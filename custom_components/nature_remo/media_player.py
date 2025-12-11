@@ -1,9 +1,8 @@
 import logging
 from typing import Callable
-from homeassistant.components.media_player.const import SUPPORT_NEXT_TRACK, SUPPORT_PAUSE, SUPPORT_PLAY, SUPPORT_PREVIOUS_TRACK, SUPPORT_SELECT_SOURCE, SUPPORT_STOP, SUPPORT_TURN_OFF, SUPPORT_TURN_ON, SUPPORT_VOLUME_MUTE, SUPPORT_VOLUME_STEP
 from homeassistant.config_entries import ConfigEntry
 
-from homeassistant.components.media_player import MediaPlayerDeviceClass, MediaPlayerEntity
+from homeassistant.components.media_player import MediaPlayerDeviceClass, MediaPlayerEntity, MediaPlayerEntityFeature
 from homeassistant.const import STATE_IDLE, STATE_OFF, STATE_PAUSED, STATE_PLAYING
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
@@ -112,29 +111,29 @@ class NatureRemoTV(NatureEntity, MediaPlayerEntity):
     def _on_data_update(self, appliance: dict):
         super()._on_data_update(appliance)
         buttons: list[str] = [x["name"] for x in appliance["tv"]["buttons"]]
-        features = 0
+        features = MediaPlayerEntityFeature(0)
         self._attr_source_list = []
         if "power" in buttons:
-            features |= SUPPORT_TURN_ON | SUPPORT_TURN_OFF
+            features |= MediaPlayerEntityFeature.TURN_ON | MediaPlayerEntityFeature.TURN_OFF
         for x in buttons:
             if not x.startswith("input-"):
                 continue
             self._attr_source_list.append(x[6:])
-            features |= SUPPORT_SELECT_SOURCE
+            features |= MediaPlayerEntityFeature.SELECT_SOURCE
         if "mute" in buttons:
-            features |= SUPPORT_VOLUME_MUTE
+            features |= MediaPlayerEntityFeature.VOLUME_MUTE
         if "vol-up" in buttons and "vol-down" in buttons:
-            features |= SUPPORT_VOLUME_STEP
+            features |= MediaPlayerEntityFeature.VOLUME_STEP
         if "play" in buttons:
-            features |= SUPPORT_PLAY
+            features |= MediaPlayerEntityFeature.PLAY
         if "pause" in buttons:
-            features |= SUPPORT_PAUSE
+            features |= MediaPlayerEntityFeature.PAUSE
         if "stop" in buttons:
-            features |= SUPPORT_STOP
+            features |= MediaPlayerEntityFeature.STOP
         if "prev" in buttons:
-            features |= SUPPORT_PREVIOUS_TRACK
+            features |= MediaPlayerEntityFeature.PREVIOUS_TRACK
         if "next" in buttons:
-            features |= SUPPORT_NEXT_TRACK
+            features |= MediaPlayerEntityFeature.NEXT_TRACK
         self._attr_supported_features = features
         self._on_post_response(appliance["tv"]["state"])
 
