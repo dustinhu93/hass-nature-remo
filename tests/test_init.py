@@ -235,3 +235,33 @@ async def test_smart_meter_interval(hass, setup, account, freezer, age, expected
         x["updated_at"] = (utcnow() - timedelta(seconds=age)).isoformat()
     interval = setup.runtime_data.appliances._get_update_interval(data)
     assert interval.total_seconds() == max(expected, 5)
+
+
+@pytest.mark.parametrize("failure", ["skipped reading", "server error"])
+async def test_smart_meter_availability(
+    hass, setup, account, aioclient_mock, freezer, failure
+):
+    """The meter survives short gaps, but not long ones."""
+    if failure == "server error":
+        aioclient_mock.clear_requests()
+        aioclient_mock.get(re.compile(f"{API}/.*"), status=500)
+
+    async def tick(seconds):
+        freezer.tick(seconds)
+        await _advance(hass, 0)
+
+    for _ in range(4):
+        await tick(130)
+        assert hass.states.get("sensor.meter_instantaneous").state == "500"
+    await tick(130)
+    assert hass.states.get("sensor.meter_instantaneous").state == "unavailable"
+    assert hass.states.get("sensor.meter_normal_cumulative").state == "unavailable"
+
+    now = utcnow().isoformat()
+    for x in account["appliances"][-1]["smart_meter"]["echonetlite_properties"]:
+        x["updated_at"] = now
+    aioclient_mock.clear_requests()
+    for path, data in account.items():
+        aioclient_mock.get(f"{API}/{path}", json=data, headers=HEADERS)
+    await tick(130)
+    assert hass.states.get("sensor.meter_instantaneous").state == "500"

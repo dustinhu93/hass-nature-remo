@@ -1,6 +1,6 @@
 """Support for Nature Remo E energy sensor."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 import logging
 
 from homeassistant.components.sensor import (
@@ -16,13 +16,15 @@ from homeassistant.const import (
     UnitOfPower,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
 )
+from homeassistant.util.dt import utcnow
 
 from .common import (
     AppliancesUpdateCoordinator,
@@ -35,9 +37,12 @@ from .common import (
     create_device_device_info,
     get_smart_meter_properties,
     modify_utc_z,
+    str_to_datetime,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+SMART_METER_TIMEOUT = timedelta(minutes=10)
 
 _ENERGY_UNITS = {
     0x00: 1,
@@ -157,7 +162,15 @@ class RemoSensorValEntity(RemoSensorEntity, SensorEntity):
 
 
 class SmartMeterEntity(NatureEntity, SensorEntity):
+    """Base entity for smart meter values.
+
+    Meters skip a reading now and then, and so may a request fail. The last value
+    is kept until it is older than SMART_METER_TIMEOUT.
+    """
+
     coordinator: AppliancesUpdateCoordinator
+    _cancel_expiry: CALLBACK_TYPE | None = None
+    _updated_at: datetime
 
     def __init__(
         self,
@@ -172,17 +185,56 @@ class SmartMeterEntity(NatureEntity, SensorEntity):
         self._key = key
         self._on_data_update(appliance)
 
+    @property
+    def available(self) -> bool:
+        """Return whether the meter exists and its last reading is recent."""
+        return (
+            self._remo_id in self.coordinator.data
+            and utcnow() < self._updated_at + SMART_METER_TIMEOUT
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Start watching the age of the reading."""
+        await super().async_added_to_hass()
+        self._schedule_expiry()
+        self.async_on_remove(self._unschedule_expiry)
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Opt in to in-place entity_id changes, nothing is keyed on entity_id."""
+        super().async_entity_id_changed(old_entity_id)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        super()._handle_coordinator_update()
+        self._schedule_expiry()
+
+    @callback
+    def _schedule_expiry(self) -> None:
+        """Write the state on expiry, as repeated failures don't trigger updates."""
+        self._unschedule_expiry()
+        expires_at = self._updated_at + SMART_METER_TIMEOUT
+        if expires_at > utcnow():
+            self._cancel_expiry = async_track_point_in_utc_time(
+                self.hass, self._on_expiry, expires_at
+            )
+
+    @callback
+    def _unschedule_expiry(self) -> None:
+        if self._cancel_expiry is not None:
+            self._cancel_expiry()
+            self._cancel_expiry = None
+
+    @callback
+    def _on_expiry(self, _now: datetime) -> None:
+        self._cancel_expiry = None
+        self.async_write_ha_state()
+
     def _on_data_update(self, appliance: dict):
         super()._on_data_update(appliance)
-        echonetlite_properties = appliance["smart_meter"]["echonetlite_properties"]
-        updated_at = modify_utc_z(next(v for v in echonetlite_properties)["updated_at"])
-        self._attr_extra_state_attributes = {
-            "updated_at": updated_at,
-        }
-        updated_at = datetime.fromisoformat(updated_at)
-        if self._attr_available:
-            limit = datetime.now(UTC) - timedelta(seconds=125)
-            self._attr_available = updated_at >= limit
+        updated_at = get_smart_meter_properties(appliance)[0]["updated_at"]
+        self._updated_at = str_to_datetime(updated_at)
+        self._attr_extra_state_attributes = {"updated_at": modify_utc_z(updated_at)}
 
 
 class PowerEntity(SmartMeterEntity):
