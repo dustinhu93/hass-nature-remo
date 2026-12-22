@@ -1,21 +1,31 @@
+from collections.abc import Callable
 import logging
-from typing import Callable
 
 from homeassistant.components.button import ButtonEntity
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .common import (DOMAIN, ICONS_MAP, AppliancesUpdateCoordinator, NatureEntity,
-                     check_update, create_appliance_device_info)
+from .common import (
+    ICONS_MAP,
+    AppliancesUpdateCoordinator,
+    NatureEntity,
+    NatureRemoConfigEntry,
+    check_update,
+    create_appliance_device_info,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: NatureRemoConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+):
     _LOGGER.debug("Setting up button platform.")
-    appliances: AppliancesUpdateCoordinator = hass.data[DOMAIN]["appliances"]
-    post: Callable = hass.data[DOMAIN]["post"]
+    appliances: AppliancesUpdateCoordinator = entry.runtime_data.appliances
+    post: Callable = entry.runtime_data.api.post
 
     def on_add(appliance: dict):
         device_info = create_appliance_device_info(appliance)
@@ -26,7 +36,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
 
 class SignalButtonEntity(NatureEntity, ButtonEntity):
-    def __init__(self, appliances: AppliancesUpdateCoordinator, post: Callable, signal: str, device_info: DeviceInfo):
+    def __init__(
+        self,
+        appliances: AppliancesUpdateCoordinator,
+        post: Callable,
+        signal: str,
+        device_info: DeviceInfo,
+    ):
         super().__init__(appliances, signal["id"], signal["id"], device_info)
         self._attr_icon = ICONS_MAP.get(signal["image"])
         self._attr_name = signal["name"]

@@ -1,16 +1,16 @@
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import logging
 
 from homeassistant.components.binary_sensor import (
     BinarySensorDeviceClass,
     BinarySensorEntity,
 )
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .common import (
-    DOMAIN,
+    NatureRemoConfigEntry,
     NatureUpdateCoordinator,
     RemoSensorEntity,
     check_update,
@@ -22,10 +22,12 @@ _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities
+    hass: HomeAssistant,
+    entry: NatureRemoConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ):
     _LOGGER.debug("Setting up binary_sensor platform.")
-    devices: NatureUpdateCoordinator = hass.data[DOMAIN]["devices"]
+    devices: NatureUpdateCoordinator = entry.runtime_data.devices
 
     def on_add(device: dict):
         device_info = create_device_device_info(device)
@@ -50,5 +52,5 @@ class RemoMotionEntity(RemoSensorEntity, BinarySensorEntity):
         super()._on_data_update(device)
         mo: dict[str, str] = device["newest_events"]["mo"]
         created_at = str_to_datetime(mo["created_at"])
-        limit = datetime.now(timezone.utc) - timedelta(minutes=1)
+        limit = datetime.now(UTC) - timedelta(minutes=1)
         self._attr_is_on = created_at >= limit

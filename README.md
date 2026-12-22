@@ -27,7 +27,11 @@ Yet another [Home Assistant](https://www.home-assistant.io) component for [Natur
   - [x] Send IR command
   - [x] Delete IR command
 
-Tested on Home Assistant Core 2021.12.1 on Supervised
+Requires Home Assistant 2026.11 or later.
+
+### Relation to the official integration
+
+Since 2026.11, Home Assistant includes an [official Nature Remo integration](https://www.home-assistant.io/integrations/nature_remo), which only provides sensors. Both use the domain `nature_remo`, so while this one is installed it replaces the official one. The two don't share configuration or entities: to switch, delete the integration entry first and set it up again afterwards.
 
 ## Installation
 
@@ -41,11 +45,11 @@ Tested on Home Assistant Core 2021.12.1 on Supervised
 {path_to_your_config}
 ├── configuration.yaml
 └── custom_components
-    └── nature_remo
-        ├── __init__.py
-        ├── climate.py
-        ├── manifest.json
-        └── sensor.py
+    └── nature_remo
+        ├── __init__.py
+        ├── manifest.json
+        ├── ...
+        └── translations
 ```
 
 ### Install via git submodule
@@ -61,3 +65,14 @@ git submodule add https://github.com/vwt12eh8/hass-nature-remo.git {path_to_cust
 1. Go to https://home.nature.global and sign in/up
 1. Generate access token
 1. [Add integration](https://my.home-assistant.io/redirect/config_flow_start?domain=nature_remo)
+
+To replace the access token later, choose "Reconfigure" in the menu of the integration entry.
+
+## Development
+
+Tests need Python 3.14.
+
+```sh
+pip install -r requirements_test.txt
+pytest
+```

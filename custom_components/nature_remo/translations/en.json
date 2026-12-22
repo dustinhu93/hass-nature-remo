@@ -1,0 +1,39 @@
+{
+    "title": "Nature Remo",
+    "config": {
+        "step": {
+            "user": {
+                "description": "Enter an access token created at {token_url}.",
+                "data": {
+                    "access_token": "Access token"
+                }
+            },
+            "reauth_confirm": {
+                "title": "Access token rejected",
+                "description": "The Nature API rejected the access token. Enter a new one created at {token_url}.",
+                "data": {
+                    "access_token": "Access token"
+                }
+            },
+            "reconfigure": {
+                "description": "Enter a new access token created at {token_url}.",
+                "data": {
+                    "access_token": "Access token"
+                }
+            }
+        },
+        "error": {
+            "cannot_connect": "Failed to connect",
+            "code_401": "The access token is invalid",
+            "code_429": "The API rate limit is exceeded. Wait a few minutes and try again"
+        }
+    },
+    "device_automation": {
+        "action_type": {
+            "send_command": "Send command with {entity_name}"
+        },
+        "extra_fields": {
+            "command": "Command"
+        }
+    }
+}

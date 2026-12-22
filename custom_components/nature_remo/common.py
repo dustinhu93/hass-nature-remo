@@ -1,14 +1,19 @@
-from datetime import datetime, timedelta
+"""Shared code for the Nature Remo integration."""
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 import logging
-from typing import Callable, Iterable
-from aiohttp.client import ClientSession
+from typing import Any
+
+from aiohttp import ClientError, ClientResponse, ClientSession
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ACCESS_TOKEN
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers import event
-from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers.device_registry import CONNECTION_NETWORK_MAC, DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
     DataUpdateCoordinator,
@@ -16,9 +21,15 @@ from homeassistant.helpers.update_coordinator import (
 )
 from homeassistant.util.dt import utcnow
 
+_LOGGER = logging.getLogger(__name__)
+
 DOMAIN = "nature_remo"
 
 RESOURCE = "https://api.nature.global/1"
+
+UPDATE_INTERVAL = timedelta(minutes=1)
+MIN_UPDATE_INTERVAL = timedelta(seconds=5)
+MAX_UPDATE_INTERVAL = timedelta(minutes=2)
 
 ICONS_MAP = {
     "ico_0": "mdi:numeric-0",
@@ -45,133 +56,169 @@ ICONS_MAP = {
 }
 
 
-class NatureUpdateCoordinator(DataUpdateCoordinator[dict[str, dict]]):
-    _next_update: datetime = None
+type NatureRemoConfigEntry = ConfigEntry[NatureRemoData]
+
+
+class NatureRemoApi:
+    """Minimal client for the Nature Remo cloud API."""
 
     def __init__(
         self,
         hass: HomeAssistant,
-        logger: logging.Logger,
-        entry: ConfigEntry,
+        entry: NatureRemoConfigEntry,
         session: ClientSession,
-        rate_limit: DataUpdateCoordinator,
+        rate_limit: DataUpdateCoordinator[dict],
+    ) -> None:
+        """Initialize the client."""
+        self.rate_limit = rate_limit
+        self._entry = entry
+        self._hass = hass
+        self._session = session
+
+    @property
+    def rate_limited(self) -> bool:
+        """Return whether the request quota is used up."""
+        data = self.rate_limit.data_or_none
+        return data is not None and data["remaining"] <= 0
+
+    async def request(
+        self, method: str, path: str, data: dict | None = None
+    ) -> ClientResponse:
+        """Send a request and record the reported rate limit."""
+        headers = {"Authorization": f"Bearer {self._entry.data[CONF_ACCESS_TOKEN]}"}
+        response = await self._session.request(
+            method, f"{RESOURCE}/{path}", data=data, headers=headers
+        )
+        remaining = response.headers.get("x-rate-limit-remaining")
+        reset = response.headers.get("x-rate-limit-reset")
+        if remaining is not None and reset is not None:
+            self.rate_limit.async_set_updated_data(
+                {
+                    "remaining": int(remaining),
+                    "reset": datetime.fromtimestamp(int(reset), UTC),
+                }
+            )
+        return response
+
+    async def post(self, path: str, data: dict | None = None) -> Any:
+        """Send a command."""
+        _LOGGER.debug("Trying to request post:%s, data:%s", path, data)
+        try:
+            response = await self.request("POST", path, data)
+            if response.status == 200:
+                return await response.json()
+        except (ClientError, TimeoutError) as err:
+            raise HomeAssistantError(
+                f"Error communicating with the Nature API: {err}"
+            ) from err
+        if response.status == 401:
+            self._entry.async_start_reauth(self._hass)
+            raise HomeAssistantError("The Nature API rejected the access token")
+        if response.status == 429:
+            raise HomeAssistantError("The Nature API rate limit is exceeded")
+        raise HomeAssistantError(
+            f"The Nature API returned status code {response.status}"
+        )
+
+
+class NatureUpdateCoordinator(DataUpdateCoordinator[dict[str, dict]]):
+    """Poll one of the list endpoints."""
+
+    config_entry: NatureRemoConfigEntry
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: NatureRemoConfigEntry,
+        api: NatureRemoApi,
         path: str,
     ) -> None:
+        """Initialize the coordinator."""
         super().__init__(
             hass,
-            logger,
+            _LOGGER,
+            config_entry=entry,
             name=f"Nature Remo {path} update",
+            update_interval=UPDATE_INTERVAL,
         )
-        self.entry = entry
+        self.api = api
         self.path = path
-        self.rate_limit = rate_limit
-        self.session = session
-        self.update_interval = timedelta(minutes=1)
 
-    async def _async_update_data(self):
-        access_token: str = self.entry.data[CONF_ACCESS_TOKEN]
-        headers = {"Authorization": f"Bearer {access_token}"}
-        response = await self.session.get(f"{RESOURCE}/{self.path}", headers=headers)
+    async def _async_update_data(self) -> dict[str, dict]:
+        """Fetch the latest data."""
+        # Failed updates are retried at the normal interval
+        self.update_interval = UPDATE_INTERVAL
+        response = await self.api.request("GET", self.path)
         if response.status == 401:
-            raise ConfigEntryAuthFailed()
-        if "x-rate-limit-remaining" in response.headers:
-            remaining = int(response.headers.get("x-rate-limit-remaining"))
-            reset = datetime.fromtimestamp(
-                int(response.headers.get("x-rate-limit-reset"))
+            raise ConfigEntryAuthFailed("The Nature API rejected the access token")
+        if response.status == 429:
+            raise UpdateFailed(
+                "The Nature API rate limit is exceeded",
+                retry_after=self._seconds_until_reset(),
             )
-            self.rate_limit.async_set_updated_data(
-                {"remaining": remaining, "reset": reset}
-            )
-            if response.status == 429:
-                self._schedule_refresh()
         if response.status != 200:
             raise UpdateFailed(f"status code: {response.status}")
         data = await response.json()
-        self._next_update = self._get_next_update(data)
+        self.update_interval = self._get_update_interval(data)
         return {x["id"]: x for x in data}
 
-    def _get_next_update(self, data):
-        return None
+    def _seconds_until_reset(self) -> float | None:
+        """Return the time until requests are accepted again."""
+        if (data := self.api.rate_limit.data_or_none) is None:
+            return None
+        delay = (data["reset"] - utcnow()).total_seconds()
+        return delay if delay > 0 else None
 
-    @callback
-    def _schedule_refresh(self):
-        """Schedule a refresh."""
-        if self.update_interval is None:
-            return
-
-        if self.config_entry and self.config_entry.pref_disable_polling:
-            return
-
-        if self._unsub_refresh:
-            self._unsub_refresh()
-            self._unsub_refresh = None
-
-        time = utcnow().replace(microsecond=0)
-        if self._next_update is not None:
-            if time <= self._next_update:
-                time = self._next_update
-            else:
-                time = time.replace(second=self._next_update.second)
-                while time < utcnow():
-                    time += self.update_interval
-        else:
-            time += self.update_interval
-
-        # We _floor_ utcnow to create a schedule on a rounded second,
-        # minimizing the time between the point and the real activation.
-        # That way we obtain a constant update frequency,
-        # as long as the update process takes less than a second
-        self._unsub_refresh = event.async_track_point_in_utc_time(
-            self.hass,
-            self._handle_refresh_interval,
-            time,
-        )
+    def _get_update_interval(self, data: list[dict]) -> timedelta:
+        """Return the time to wait until the next update."""
+        return UPDATE_INTERVAL
 
 
 class AppliancesUpdateCoordinator(NatureUpdateCoordinator):
-    def __init__(
-        self,
-        hass: HomeAssistant,
-        logger: logging.Logger,
-        entry: ConfigEntry,
-        session: ClientSession,
-        rate_limit: DataUpdateCoordinator,
-    ) -> None:
-        super().__init__(
-            hass,
-            logger,
-            entry,
-            session,
-            rate_limit,
-            "appliances",
-        )
+    """Poll appliances, in step with the smart meter if there is one."""
 
-    def _get_next_update(self, appliances):
-        val = max(
+    def __init__(
+        self, hass: HomeAssistant, entry: NatureRemoConfigEntry, api: NatureRemoApi
+    ) -> None:
+        """Initialize the coordinator."""
+        super().__init__(hass, entry, api, "appliances")
+
+    def _get_update_interval(self, data: list[dict]) -> timedelta:
+        """Aim for shortly after the smart meter publishes its next value."""
+        updated_at = max(
             (
-                str_to_datetime(
-                    x["smart_meter"]["echonetlite_properties"][0]["updated_at"]
-                )
-                for x in appliances
-                if "smart_meter" in x
+                str_to_datetime(properties[0]["updated_at"])
+                for x in data
+                if (properties := get_smart_meter_properties(x))
             ),
             default=None,
         )
-        if val is not None:
-            now = utcnow()
-            val += timedelta(seconds=62)
-            retry = val + timedelta(seconds=5)
-            if val < now and retry >= now:
-                return retry
-            retry = val + timedelta(seconds=10)
-            if val < now and retry >= now:
-                return retry
-            return val
-        return super()._get_next_update(appliances)
+        if updated_at is None:
+            return UPDATE_INTERVAL
+
+        now = utcnow()
+        target = updated_at + timedelta(seconds=62)
+        if target <= now:
+            late = now - target
+            if late <= timedelta(seconds=10):
+                # The new value is due any moment
+                return MIN_UPDATE_INTERVAL
+            # Keep the phase of the meter without polling more often
+            target = now + UPDATE_INTERVAL - late % UPDATE_INTERVAL
+        return min(max(target - now, MIN_UPDATE_INTERVAL), MAX_UPDATE_INTERVAL)
 
 
-class NatureEntity(CoordinatorEntity):
-    coordinator: NatureUpdateCoordinator
+@dataclass
+class NatureRemoData:
+    """Runtime data of a config entry."""
+
+    api: NatureRemoApi
+    devices: NatureUpdateCoordinator
+    appliances: AppliancesUpdateCoordinator
+
+
+class NatureEntity(CoordinatorEntity[NatureUpdateCoordinator]):
+    """Base entity."""
 
     def __init__(
         self,
@@ -193,7 +240,7 @@ class NatureEntity(CoordinatorEntity):
     def _handle_coordinator_update(self):
         if (
             not self.coordinator.last_update_success
-            and self.coordinator.rate_limit.data["remaining"] <= 0
+            and self.coordinator.api.rate_limited
         ):
             return
         self._attr_available = (
@@ -209,6 +256,8 @@ class NatureEntity(CoordinatorEntity):
 
 
 class RemoSensorEntity(NatureEntity):
+    """Base entity for values measured by a Remo."""
+
     def __init__(
         self,
         coordinator: NatureUpdateCoordinator,
@@ -231,20 +280,28 @@ class RemoSensorEntity(NatureEntity):
         return super()._on_data_update(device)
 
 
-def create_appliance_device_info(appliance: dict):
+def create_appliance_device_info(
+    appliance: dict, via_device_id: str | None = None
+) -> DeviceInfo:
+    """Build the device info of an appliance.
+
+    Only the setup code knows the registry id of the Remo. Entities leave it out
+    and attach to the device which has already been linked.
+    """
+    model = appliance["model"] or {}
     info = DeviceInfo(
         identifiers={(DOMAIN, appliance["id"])},
         name=appliance["nickname"],
-        via_device=(DOMAIN, appliance["device"]["id"]),
+        manufacturer=model.get("manufacturer"),
+        model=model.get("name"),
     )
-    model = appliance["model"]
-    if model is not None:
-        info["manufacturer"] = appliance["model"]["manufacturer"]
-        info["model"] = appliance["model"]["name"]
+    if via_device_id is not None:
+        info.via_device_id = via_device_id
     return info
 
 
-def create_device_device_info(device: dict):
+def create_device_device_info(device: dict) -> DeviceInfo:
+    """Build the device info of a Remo."""
     return DeviceInfo(
         connections={(CONNECTION_NETWORK_MAC, device["mac_address"])},
         identifiers={(DOMAIN, device["id"])},
@@ -256,32 +313,41 @@ def create_device_device_info(device: dict):
 
 
 def check_update(
-    entry: ConfigEntry,
-    async_add_entities: Callable,
+    entry: NatureRemoConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
     coordinator: NatureUpdateCoordinator,
     found: Callable[[dict], Iterable],
-):
-    added = []
+) -> None:
+    """Add entities for current items, and for items which appear later."""
+    added: set[str] = set()
 
-    def updated():
+    @callback
+    def updated() -> None:
         if not coordinator.last_update_success:
             return
-        entries = []
-        for x in coordinator.data.values():
-            id = x["id"]
-            if id in added:
+        entities = []
+        for item_id, item in coordinator.data.items():
+            if item_id in added:
                 continue
-            entries.extend(found(x))
-            added.append(id)
-        async_add_entities(entries)
+            entities.extend(found(item))
+            added.add(item_id)
+        if entities:
+            async_add_entities(entities)
 
     entry.async_on_unload(coordinator.async_add_listener(updated))
     updated()
 
 
-def modify_utc_z(s: str):
+def get_smart_meter_properties(appliance: dict) -> list[dict]:
+    """Return the ECHONET Lite properties of a smart meter."""
+    return (appliance.get("smart_meter") or {}).get("echonetlite_properties") or []
+
+
+def modify_utc_z(s: str) -> str:
+    """Replace the Z suffix with a numeric UTC offset."""
     return s.replace("Z", "+00:00")
 
 
-def str_to_datetime(s: str):
+def str_to_datetime(s: str) -> datetime:
+    """Parse a timestamp of the API."""
     return datetime.fromisoformat(modify_utc_z(s))

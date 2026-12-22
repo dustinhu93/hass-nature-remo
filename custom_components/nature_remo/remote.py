@@ -1,15 +1,17 @@
 import asyncio
+from collections.abc import Callable, Iterable
 import logging
-from typing import Callable, Iterable
-from homeassistant.config_entries import ConfigEntry
 
 from homeassistant.components.remote import RemoteEntity, RemoteEntityFeature
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
 from .common import (
-    DOMAIN,
     AppliancesUpdateCoordinator,
     NatureEntity,
+    NatureRemoConfigEntry,
     check_update,
     create_appliance_device_info,
 )
@@ -22,11 +24,13 @@ _ACTIVITY_FILTER = [
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities
+    hass: HomeAssistant,
+    entry: NatureRemoConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ):
     _LOGGER.debug("Setting up remote platform.")
-    appliances: AppliancesUpdateCoordinator = hass.data[DOMAIN]["appliances"]
-    post: Callable = hass.data[DOMAIN]["post"]
+    appliances: AppliancesUpdateCoordinator = entry.runtime_data.appliances
+    post: Callable = entry.runtime_data.api.post
 
     def on_add(appliance: dict):
         if (
@@ -61,14 +65,15 @@ class NatureRemoIR(NatureEntity, RemoteEntity):
         if appliance["type"] == "LIGHT":
             self._aptype = "light"
             self._attr_supported_features |= RemoteEntityFeature.ACTIVITY
-            self._attr_icon = "hass:lightbulb"
+            self._attr_icon = "mdi:lightbulb"
         elif appliance["type"] == "TV":
             self._aptype = "tv"
             self._attr_icon = "mdi:television"
         self._on_data_update(appliance)
 
-    async def async_delete_command(self, command: str, **kwargs):
-        await self._post(f"signals/{command}/delete")
+    async def async_delete_command(self, command: Iterable[str], **kwargs):
+        for signal_id in command:
+            await self._post(f"signals/{signal_id}/delete")
 
     async def async_send_command(
         self,
@@ -108,7 +113,7 @@ class NatureRemoIR(NatureEntity, RemoteEntity):
                 break
             await asyncio.sleep(delay_secs)
 
-    async def async_turn_off(self, activity: str = None, **kwargs):
+    async def async_turn_off(self, activity: str | None = None, **kwargs):
         buttons = self._attr_extra_state_attributes.get("buttons")
         if buttons is not None:
             state = await self._async_send_button(
@@ -117,7 +122,7 @@ class NatureRemoIR(NatureEntity, RemoteEntity):
             if state is not None:
                 self._attr_is_on = activity is not None
                 self._on_post_response(state)
-                self._async_write_ha_state()
+                self.async_write_ha_state()
                 return
         signals: dict = self._attr_extra_state_attributes["signals"]
         signal = next((v for v in signals if v["image"] == "ico_off"), None)
@@ -130,7 +135,7 @@ class NatureRemoIR(NatureEntity, RemoteEntity):
             self._attr_current_activity = None
         self.async_write_ha_state()
 
-    async def async_turn_on(self, activity: str = None, **kwargs):
+    async def async_turn_on(self, activity: str | None = None, **kwargs):
         buttons = self._attr_extra_state_attributes.get("buttons")
         if buttons is not None:
             state = await self._async_send_button(
@@ -139,7 +144,7 @@ class NatureRemoIR(NatureEntity, RemoteEntity):
             if state is not None:
                 self._attr_is_on = True
                 self._on_post_response(state)
-                self._async_write_ha_state()
+                self.async_write_ha_state()
                 return
         signals: dict = self._attr_extra_state_attributes["signals"]
         signal = next((v for v in signals if v["image"] == "ico_on"), None)
