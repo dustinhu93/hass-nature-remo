@@ -3,23 +3,37 @@
     "config": {
         "step": {
             "user": {
-                "description": "https://home.nature.global/home で作成したアクセストークンを以下に入力してください",
+                "description": "{token_url} で作成したアクセストークンを以下に入力してください",
+                "data": {
+                    "access_token": "アクセストークン"
+                }
+            },
+            "reauth_confirm": {
+                "title": "アクセストークンが無効です",
+                "description": "アクセストークンが拒否されました。{token_url} で新しく作成したものを入力してください",
+                "data": {
+                    "access_token": "アクセストークン"
+                }
+            },
+            "reconfigure": {
+                "description": "{token_url} で作成した新しいアクセストークンを入力してください",
                 "data": {
                     "access_token": "アクセストークン"
                 }
             }
         },
         "error": {
+            "cannot_connect": "接続に失敗しました",
             "code_401": "アクセストークンが正しくありません",
             "code_429": "API制限に達しました。数分待って再試行してください"
-        },
-        "abort": {
-            "reauth_successful": "アクセストークンを更新しました。"
         }
     },
     "device_automation": {
         "action_type": {
-            "send_command": "コマンド送信"
+            "send_command": "{entity_name} でコマンド送信"
+        },
+        "extra_fields": {
+            "command": "コマンド"
         }
     }
 }

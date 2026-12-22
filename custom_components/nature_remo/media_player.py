@@ -1,12 +1,23 @@
+from collections.abc import Callable
 import logging
-from typing import Callable
-from homeassistant.config_entries import ConfigEntry
 
-from homeassistant.components.media_player import MediaPlayerDeviceClass, MediaPlayerEntity, MediaPlayerEntityFeature
-from homeassistant.const import STATE_IDLE, STATE_OFF, STATE_PAUSED, STATE_PLAYING
+from homeassistant.components.media_player import (
+    MediaPlayerDeviceClass,
+    MediaPlayerEntity,
+    MediaPlayerEntityFeature,
+    MediaPlayerState,
+)
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo
-from .common import DOMAIN, AppliancesUpdateCoordinator, NatureEntity, check_update, create_appliance_device_info
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+
+from .common import (
+    AppliancesUpdateCoordinator,
+    NatureEntity,
+    NatureRemoConfigEntry,
+    check_update,
+    create_appliance_device_info,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -17,10 +28,14 @@ _INPUT_TO_SOURCE = {
 }
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: NatureRemoConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+):
     _LOGGER.debug("Setting up media_player platform.")
-    appliances: AppliancesUpdateCoordinator = hass.data[DOMAIN]["appliances"]
-    post: Callable = hass.data[DOMAIN]["post"]
+    appliances: AppliancesUpdateCoordinator = entry.runtime_data.appliances
+    post: Callable = entry.runtime_data.api.post
 
     def on_add(appliance: dict):
         if appliance["type"] != "TV":
@@ -34,11 +49,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 class NatureRemoTV(NatureEntity, MediaPlayerEntity):
     _attr_assumed_state = True
     _attr_device_class = MediaPlayerDeviceClass.TV
-    _attr_state = STATE_OFF
+    _attr_state = MediaPlayerState.OFF
 
-    def __init__(self, appliances: AppliancesUpdateCoordinator, post: Callable, appliance: dict, device_info: DeviceInfo):
-        super().__init__(appliances,
-                         appliance["id"], f'{appliance["id"]}-tv', device_info)
+    def __init__(
+        self,
+        appliances: AppliancesUpdateCoordinator,
+        post: Callable,
+        appliance: dict,
+        device_info: DeviceInfo,
+    ):
+        super().__init__(
+            appliances, appliance["id"], f"{appliance['id']}-tv", device_info
+        )
         self._attr_name = appliance["nickname"]
         self._post = post
         self._attr_icon = "mdi:television"
@@ -46,67 +68,71 @@ class NatureRemoTV(NatureEntity, MediaPlayerEntity):
 
     async def async_turn_off(self):
         state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "power"})
-        self._attr_state = STATE_OFF
+        self._attr_state = MediaPlayerState.OFF
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_turn_on(self):
         state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "power"})
-        if self._attr_state == STATE_OFF:
-            self._attr_state = STATE_IDLE
+        if self._attr_state == MediaPlayerState.OFF:
+            self._attr_state = MediaPlayerState.IDLE
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_select_source(self, source):
-        state = await self._post(f"appliances/{self._remo_id}/tv", {"button": f"input-{source}"})
+        state = await self._post(
+            f"appliances/{self._remo_id}/tv", {"button": f"input-{source}"}
+        )
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_mute_volume(self, mute):
         state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "mute"})
         self._attr_is_volume_muted = mute
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_volume_down(self):
-        state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "vol-down"})
+        state = await self._post(
+            f"appliances/{self._remo_id}/tv", {"button": "vol-down"}
+        )
         self._attr_is_volume_muted = False
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_volume_up(self):
         state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "vol-up"})
         self._attr_is_volume_muted = False
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_media_play(self):
         state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "play"})
-        self._attr_state = STATE_PLAYING
+        self._attr_state = MediaPlayerState.PLAYING
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_media_pause(self):
         state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "pause"})
-        self._attr_state = STATE_PAUSED
+        self._attr_state = MediaPlayerState.PAUSED
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_media_stop(self):
-        state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "pause"})
-        self._attr_state = STATE_IDLE
+        state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "stop"})
+        self._attr_state = MediaPlayerState.IDLE
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_media_previous_track(self):
         state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "prev"})
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     async def async_media_next_track(self):
         state = await self._post(f"appliances/{self._remo_id}/tv", {"button": "next"})
         self._on_post_response(state)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     def _on_data_update(self, appliance: dict):
         super()._on_data_update(appliance)
@@ -114,7 +140,9 @@ class NatureRemoTV(NatureEntity, MediaPlayerEntity):
         features = MediaPlayerEntityFeature(0)
         self._attr_source_list = []
         if "power" in buttons:
-            features |= MediaPlayerEntityFeature.TURN_ON | MediaPlayerEntityFeature.TURN_OFF
+            features |= (
+                MediaPlayerEntityFeature.TURN_ON | MediaPlayerEntityFeature.TURN_OFF
+            )
         for x in buttons:
             if not x.startswith("input-"):
                 continue

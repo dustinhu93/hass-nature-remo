@@ -1,27 +1,26 @@
 """Support for Nature Remo AC."""
 
-from datetime import timedelta  # noqa: I001
+from collections.abc import Callable
+from datetime import timedelta
 import logging
-from typing import Callable
 
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import callback
 from homeassistant.components.climate import (
     ClimateEntity,
-    HVACMode,
     ClimateEntityFeature,
+    HVACMode,
 )
-
-from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.const import UnitOfTemperature
+from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.restore_state import RestoreEntity
 
-from homeassistant.const import UnitOfTemperature
-
 from .common import (
-    DOMAIN,
     AppliancesUpdateCoordinator,
     NatureEntity,
+    NatureRemoConfigEntry,
     NatureUpdateCoordinator,
     check_update,
     create_appliance_device_info,
@@ -29,13 +28,12 @@ from .common import (
 
 _LOGGER = logging.getLogger(__name__)
 
-DEFAULT_COOL_TEMP = 28
-DEFAULT_HEAT_TEMP = 20
-
 SUPPORT_FLAGS = (
     ClimateEntityFeature.TARGET_TEMPERATURE
     | ClimateEntityFeature.FAN_MODE
     | ClimateEntityFeature.SWING_MODE
+    | ClimateEntityFeature.TURN_OFF
+    | ClimateEntityFeature.TURN_ON
 )
 
 MODE_HA_TO_REMO = {
@@ -70,12 +68,16 @@ DEFAULT_TEMP = {
 }
 
 
-async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities):
+async def async_setup_entry(
+    hass,
+    entry: NatureRemoConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+):
     """Set up the Nature Remo AC."""
     _LOGGER.debug("Setting up climate platform.")
-    appliances: AppliancesUpdateCoordinator = hass.data[DOMAIN]["appliances"]
-    devices: NatureUpdateCoordinator = hass.data[DOMAIN]["devices"]
-    post: Callable = hass.data[DOMAIN]["post"]
+    appliances: AppliancesUpdateCoordinator = entry.runtime_data.appliances
+    devices: NatureUpdateCoordinator = entry.runtime_data.devices
+    post: Callable = entry.runtime_data.api.post
 
     def on_add(appliance: dict):
         if appliance["type"] != "AC":
@@ -87,10 +89,9 @@ async def async_setup_entry(hass, entry: ConfigEntry, async_add_entities):
 
 
 class AirconEntity(NatureEntity, ClimateEntity, RestoreEntity):
-    """Implementation of a Nature Remo E sensor."""
+    """An air conditioner controlled through a Remo."""
 
     _attr_supported_features = SUPPORT_FLAGS
-    _last_target_temperature = {}
     _next_settings = None
     _post_cancel = None
     _updated_at: str = None
@@ -110,16 +111,28 @@ class AirconEntity(NatureEntity, ClimateEntity, RestoreEntity):
         self._post = post
         self._modes: dict = appliance["aircon"]["range"]["modes"]
         self._remo_mode = None
-        self.async_on_remove(devices.async_add_listener(self._on_device_update))
+        self._last_target_temperature: dict[str, str] = {}
         self._on_data_update(appliance)
-        self._on_device_update()
+        self._update_from_device()
 
     async def async_added_to_hass(self) -> None:
+        """Restore the previous target temperatures and subscribe to updates."""
+        await super().async_added_to_hass()
+        self.async_on_remove(self.devices.async_add_listener(self._on_device_update))
+        self.async_on_remove(self._cancel_post)
         state = await self.async_get_last_state()
-        if state is not None and state.attributes is not None:
-            self._last_target_temperature = state.attributes[
-                "previous_target_temperature"
-            ]
+        if state is not None:
+            restored = state.attributes.get("previous_target_temperature") or {}
+            # Values just received from the API are newer than the restored ones
+            self._last_target_temperature = {
+                **restored,
+                **self._last_target_temperature,
+            }
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Opt in to in-place entity_id changes, nothing is keyed on entity_id."""
+        super().async_entity_id_changed(old_entity_id)
 
     @property
     def min_temp(self):
@@ -170,11 +183,11 @@ class AirconEntity(NatureEntity, ClimateEntity, RestoreEntity):
     def extra_state_attributes(self):
         """Return device specific state attributes."""
         return {
-            "previous_target_temperature": self._last_target_temperature,
+            "previous_target_temperature": dict(self._last_target_temperature),
             "updated_at": self._updated_at,
         }
 
-    def set_temperature(self, temperature=None, hvac_mode=None, **kwargs):
+    async def async_set_temperature(self, temperature=None, hvac_mode=None, **kwargs):
         data = {}
         if hvac_mode is not None:
             _LOGGER.debug("Set hvac mode: %s", hvac_mode)
@@ -189,23 +202,31 @@ class AirconEntity(NatureEntity, ClimateEntity, RestoreEntity):
                     data["temperature"] = DEFAULT_TEMP[hvac_mode]
 
         if temperature is not None:
+            temperature = float(temperature)
             if temperature.is_integer():
                 # has to cast to whole number otherwise API will return an error
                 temperature = int(temperature)
-            _LOGGER.debug("Set temperature: %d", temperature)
+            _LOGGER.debug("Set temperature: %s", temperature)
             data["temperature"] = f"{temperature}"
 
         self._set_settings(data)
 
-    def set_hvac_mode(self, hvac_mode):
-        self.set_temperature(hvac_mode=hvac_mode)
+    async def async_set_hvac_mode(self, hvac_mode):
+        await self.async_set_temperature(hvac_mode=hvac_mode)
 
-    def set_fan_mode(self, fan_mode):
+    async def async_turn_on(self):
+        """Turn on in the mode which was last used."""
+        await self.async_set_hvac_mode(MODE_REMO_TO_HA[self._remo_mode])
+
+    async def async_turn_off(self):
+        await self.async_set_hvac_mode(HVACMode.OFF)
+
+    async def async_set_fan_mode(self, fan_mode):
         """Set new target fan mode."""
         _LOGGER.debug("Set fan mode: %s", fan_mode)
         self._set_settings({"air_volume": fan_mode})
 
-    def set_swing_mode(self, swing_mode):
+    async def async_set_swing_mode(self, swing_mode):
         _LOGGER.debug("Set swing mode: %s", swing_mode)
         self._set_settings({"air_direction": swing_mode})
 
@@ -217,10 +238,10 @@ class AirconEntity(NatureEntity, ClimateEntity, RestoreEntity):
         # hold this to determin the ac mode while it's turned-off
         self._remo_mode: str = ac_settings["mode"]
         try:
-            self._attr_target_temperature = float(ac_settings["temp"])
+            self._attr_native_target_temperature = float(ac_settings["temp"])
             self._last_target_temperature[self._remo_mode] = ac_settings["temp"]
-        except:
-            self._attr_target_temperature = None
+        except ValueError:
+            self._attr_native_target_temperature = None
 
         if ac_settings["button"] == MODE_HA_TO_REMO[HVACMode.OFF]:
             self._attr_hvac_mode = HVACMode.OFF
@@ -229,40 +250,58 @@ class AirconEntity(NatureEntity, ClimateEntity, RestoreEntity):
 
         self._attr_fan_mode = ac_settings["vol"] or None
         self._attr_swing_mode = ac_settings["dir"] or None
-        self._attr_temperature_unit = TEMP_UNIT_REMO_TO_HA[ac_settings["temp_unit"]]
+        self._attr_native_temperature_unit = TEMP_UNIT_REMO_TO_HA.get(
+            ac_settings.get("temp_unit"), UnitOfTemperature.CELSIUS
+        )
         self._updated_at: str = ac_settings["updated_at"] or None
 
     @callback
     def _on_device_update(self):
+        if self._update_from_device():
+            self.async_write_ha_state()
+
+    def _update_from_device(self) -> bool:
+        """Take the room climate from the Remo, which may lack some sensors."""
         if not self.devices.last_update_success:
-            return
-        device: dict[str, dict[str, dict[str, str]]] = self.devices.data[
-            self._device_id
-        ]
+            return False
+        if (device := self.devices.data.get(self._device_id)) is None:
+            return False
         newest_events = device["newest_events"]
-        self._attr_current_temperature = float(newest_events["te"]["val"])
-        self._attr_current_humidity = int(newest_events["hu"]["val"])
+        if "te" in newest_events:
+            self._attr_native_current_temperature = float(newest_events["te"]["val"])
+        if "hu" in newest_events:
+            self._attr_current_humidity = int(newest_events["hu"]["val"])
+        return True
 
     def _set_settings(self, data: dict):
         if self._next_settings is None:
             self._next_settings = data
         else:
             self._next_settings.update(data)
-        if self._post_cancel is not None:
-            self._post_cancel()
+        self._cancel_post()
         self._post_cancel = async_call_later(
             self.hass, timedelta(milliseconds=100), self._on_post
         )
+
+    @callback
+    def _cancel_post(self):
+        if self._post_cancel is not None:
+            self._post_cancel()
+            self._post_cancel = None
 
     async def _on_post(self, *_):
         self._post_cancel = None
         data = self._next_settings
         self._next_settings = None
-        ac_settings = await self._post(
-            f"appliances/{self._remo_id}/aircon_settings", data
-        )
+        try:
+            ac_settings = await self._post(
+                f"appliances/{self._remo_id}/aircon_settings", data
+            )
+        except HomeAssistantError as err:
+            _LOGGER.error("Failed to control %s: %s", self.entity_id, err)
+            return
         self._on_settings_update(ac_settings)
-        self._async_write_ha_state()
+        self.async_write_ha_state()
 
     def _current_mode_temp_range(self):
         temp_range = self._modes[self._remo_mode]["temp"]

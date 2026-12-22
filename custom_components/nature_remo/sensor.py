@@ -1,42 +1,48 @@
 """Support for Nature Remo E energy sensor."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import logging
-from typing import Callable
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.helpers.update_coordinator import (
-    CoordinatorEntity,
-    DataUpdateCoordinator,
-)
 
-from homeassistant.const import (
-    LIGHT_LUX,
-    PERCENTAGE,
-    UnitOfPower,
-    UnitOfTemperature,
-    UnitOfEnergy,
-)
 from homeassistant.components.sensor import (
     SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+from homeassistant.const import (
+    LIGHT_LUX,
+    PERCENTAGE,
+    EntityCategory,
+    UnitOfEnergy,
+    UnitOfPower,
+    UnitOfTemperature,
+)
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.helpers.event import async_track_point_in_utc_time
+from homeassistant.helpers.update_coordinator import (
+    CoordinatorEntity,
+    DataUpdateCoordinator,
+)
+from homeassistant.util.dt import utcnow
 
 from .common import (
-    DOMAIN,
     AppliancesUpdateCoordinator,
     NatureEntity,
+    NatureRemoConfigEntry,
     NatureUpdateCoordinator,
     RemoSensorEntity,
     check_update,
     create_appliance_device_info,
     create_device_device_info,
+    get_smart_meter_properties,
     modify_utc_z,
+    str_to_datetime,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+SMART_METER_TIMEOUT = timedelta(minutes=10)
 
 _ENERGY_UNITS = {
     0x00: 1,
@@ -52,12 +58,14 @@ _ENERGY_UNITS = {
 
 
 async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: Callable
+    hass: HomeAssistant,
+    entry: NatureRemoConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
 ):
     """Set up the Nature Remo E sensor."""
     _LOGGER.debug("Setting up sensor platform.")
-    devices: NatureUpdateCoordinator = hass.data[DOMAIN]["devices"]
-    appliances: AppliancesUpdateCoordinator = hass.data[DOMAIN]["appliances"]
+    devices: NatureUpdateCoordinator = entry.runtime_data.devices
+    appliances: AppliancesUpdateCoordinator = entry.runtime_data.appliances
 
     def on_add_device(device):
         device_info = create_device_device_info(device)
@@ -94,14 +102,19 @@ async def async_setup_entry(
         if appliance["type"] != "EL_SMART_METER":
             return
         device_info = create_appliance_device_info(appliance)
-        yield PowerEntity(appliances, appliance, device_info)
-        yield EnergyEntity(appliances, appliance, device_info, 224)
-        yield EnergyEntity(appliances, appliance, device_info, 227)
+        # Meters only publish the properties they support
+        properties = {x["epc"] for x in get_smart_meter_properties(appliance)}
+        if 231 in properties:
+            yield PowerEntity(appliances, appliance, device_info)
+        if 225 in properties:
+            for epc in (224, 227):
+                if epc in properties:
+                    yield EnergyEntity(appliances, appliance, device_info, epc)
 
     check_update(entry, async_add_entities, devices, on_add_device)
     check_update(entry, async_add_entities, appliances, on_add_appliances)
 
-    async_add_entities([RateLimitEntity(devices.rate_limit)])
+    async_add_entities([RateLimitEntity(devices.api.rate_limit)])
 
 
 class RateLimitEntity(CoordinatorEntity, SensorEntity):
@@ -114,10 +127,15 @@ class RateLimitEntity(CoordinatorEntity, SensorEntity):
 
     def __init__(self, coordinator: DataUpdateCoordinator):
         super().__init__(coordinator)
-        self._attr_native_value = self.coordinator.data["remaining"]
+        self._update_value()
 
+    def _update_value(self):
+        if (data := self.coordinator.data_or_none) is not None:
+            self._attr_native_value = data["remaining"]
+
+    @callback
     def _handle_coordinator_update(self):
-        self._attr_native_value = self.coordinator.data["remaining"]
+        self._update_value()
         return super()._handle_coordinator_update()
 
 
@@ -144,7 +162,15 @@ class RemoSensorValEntity(RemoSensorEntity, SensorEntity):
 
 
 class SmartMeterEntity(NatureEntity, SensorEntity):
+    """Base entity for smart meter values.
+
+    Meters skip a reading now and then, and so may a request fail. The last value
+    is kept until it is older than SMART_METER_TIMEOUT.
+    """
+
     coordinator: AppliancesUpdateCoordinator
+    _cancel_expiry: CALLBACK_TYPE | None = None
+    _updated_at: datetime
 
     def __init__(
         self,
@@ -159,17 +185,56 @@ class SmartMeterEntity(NatureEntity, SensorEntity):
         self._key = key
         self._on_data_update(appliance)
 
+    @property
+    def available(self) -> bool:
+        """Return whether the meter exists and its last reading is recent."""
+        return (
+            self._remo_id in self.coordinator.data
+            and utcnow() < self._updated_at + SMART_METER_TIMEOUT
+        )
+
+    async def async_added_to_hass(self) -> None:
+        """Start watching the age of the reading."""
+        await super().async_added_to_hass()
+        self._schedule_expiry()
+        self.async_on_remove(self._unschedule_expiry)
+
+    @callback
+    def async_entity_id_changed(self, old_entity_id: str) -> None:
+        """Opt in to in-place entity_id changes, nothing is keyed on entity_id."""
+        super().async_entity_id_changed(old_entity_id)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        super()._handle_coordinator_update()
+        self._schedule_expiry()
+
+    @callback
+    def _schedule_expiry(self) -> None:
+        """Write the state on expiry, as repeated failures don't trigger updates."""
+        self._unschedule_expiry()
+        expires_at = self._updated_at + SMART_METER_TIMEOUT
+        if expires_at > utcnow():
+            self._cancel_expiry = async_track_point_in_utc_time(
+                self.hass, self._on_expiry, expires_at
+            )
+
+    @callback
+    def _unschedule_expiry(self) -> None:
+        if self._cancel_expiry is not None:
+            self._cancel_expiry()
+            self._cancel_expiry = None
+
+    @callback
+    def _on_expiry(self, _now: datetime) -> None:
+        self._cancel_expiry = None
+        self.async_write_ha_state()
+
     def _on_data_update(self, appliance: dict):
         super()._on_data_update(appliance)
-        echonetlite_properties = appliance["smart_meter"]["echonetlite_properties"]
-        updated_at = modify_utc_z(next(v for v in echonetlite_properties)["updated_at"])
-        self._attr_extra_state_attributes = {
-            "updated_at": updated_at,
-        }
-        updated_at = datetime.fromisoformat(updated_at)
-        if self._attr_available:
-            limit = datetime.now(timezone.utc) - timedelta(seconds=125)
-            self._attr_available = updated_at >= limit
+        updated_at = get_smart_meter_properties(appliance)[0]["updated_at"]
+        self._updated_at = str_to_datetime(updated_at)
+        self._attr_extra_state_attributes = {"updated_at": modify_utc_z(updated_at)}
 
 
 class PowerEntity(SmartMeterEntity):
@@ -232,7 +297,12 @@ class EnergyEntity(SmartMeterEntity):
         )
         coefficient = int(
             next(
-                value["val"] for value in echonetlite_properties if value["epc"] == 211
+                (
+                    value["val"]
+                    for value in echonetlite_properties
+                    if value["epc"] == 211
+                ),
+                1,  # optional property, defaults to 1
             )
         )
         cumulative_electric_energy_unit = int(

@@ -1,14 +1,18 @@
-from html import entities
+from collections.abc import Callable
 import logging
-from typing import Callable
 
 from homeassistant.components.number import NumberEntity, NumberMode
-from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.entity import DeviceInfo, EntityCategory
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .common import (DOMAIN, NatureEntity, NatureUpdateCoordinator,
-                     check_update, create_device_device_info)
+from .common import (
+    NatureEntity,
+    NatureRemoConfigEntry,
+    NatureUpdateCoordinator,
+    check_update,
+    create_device_device_info,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -18,17 +22,25 @@ _KEY_TO_ICON = {
 }
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities):
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: NatureRemoConfigEntry,
+    async_add_entities: AddConfigEntryEntitiesCallback,
+):
     _LOGGER.debug("Setting up number platform.")
-    devices: NatureUpdateCoordinator = hass.data[DOMAIN]["devices"]
-    post: Callable = hass.data[DOMAIN]["post"]
+    devices: NatureUpdateCoordinator = entry.runtime_data.devices
+    post: Callable = entry.runtime_data.api.post
 
     def on_add(device: dict):
         device_info = create_device_device_info(device)
-        if ("temperature_offset" in device):
-            yield OffsetConfigEntity(devices, post, device, "temperature_offset", 5, 0.5, device_info)
-        if ("humidity_offset" in device):
-            yield OffsetConfigEntity(devices, post, device, "humidity_offset", 20, 5, device_info)
+        if "temperature_offset" in device:
+            yield OffsetConfigEntity(
+                devices, post, device, "temperature_offset", 5, 0.5, device_info
+            )
+        if "humidity_offset" in device:
+            yield OffsetConfigEntity(
+                devices, post, device, "humidity_offset", 20, 5, device_info
+            )
 
     check_update(entry, async_add_entities, devices, on_add)
 
@@ -36,9 +48,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 class OffsetConfigEntity(NatureEntity, NumberEntity):
     _attr_mode = NumberMode.BOX
 
-    def __init__(self, coordinator: NatureUpdateCoordinator, post: Callable, device: dict, key: str, range: float, step: float, device_info: DeviceInfo):
-        super().__init__(coordinator,
-                         device['id'], f"{device['id']}_{key}", device_info)
+    def __init__(
+        self,
+        coordinator: NatureUpdateCoordinator,
+        post: Callable,
+        device: dict,
+        key: str,
+        range: float,
+        step: float,
+        device_info: DeviceInfo,
+    ):
+        super().__init__(
+            coordinator, device["id"], f"{device['id']}_{key}", device_info
+        )
         self._attr_icon = _KEY_TO_ICON[key]
         self._attr_native_max_value = range
         self._attr_native_min_value = -range
